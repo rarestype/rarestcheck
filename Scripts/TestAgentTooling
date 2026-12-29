@@ -15,30 +15,54 @@ swift build --package-path "$macro_dir"
 "$tool" --help > /dev/null
 .github/tools/lsp_query.py --help > /dev/null
 
+# runs the tool on the sample project and checks its output with a jq filter; when the tool
+# fails or the filter does not hold, it prints the check, the tool’s exit status, its output
+# and its errors, so that a failure in CI says which check failed and why
+check() {
+    local name="$1" filter="$2"
+    shift 2
+
+    local errors output status=0
+    errors=$(mktemp)
+    output=$(python3 "$tool" --dir "$macro_dir" "$@" 2> "$errors") || status=$?
+    if [[ $status -eq 0 ]] && jq -e "$filter" <<< "$output" > /dev/null; then
+        rm "$errors"
+        echo "passed: ${name}"
+        return
+    fi
+
+    echo "failed: ${name} (exit status ${status})" >&2
+    echo "output:" >&2
+    echo "$output" >&2
+    echo "errors:" >&2
+    cat "$errors" >&2
+    rm "$errors"
+    exit 1
+}
+
 # 2. Test workspace symbol query
-python3 "$tool" --dir "$macro_dir" symbol Color | jq empty
+check "symbol" 'true' symbol Color
 
 # 3. Test definition lookup (Color type reference at line 18, col 9)
-def_out=$(python3 "$tool" --dir "$macro_dir" definition "$macro_sample" 18 9)
-echo "$def_out" | jq -e '.[0].uri and .[0].range' > /dev/null
+check "definition" '.[0].uri and .[0].range' definition "$macro_sample" 18 9
 
 # 4. Test hover documentation lookup (enum Color declaration at line 4, col 6)
-hover_out=$(python3 "$tool" --dir "$macro_dir" hover "$macro_sample" 4 6)
-echo "$hover_out" | jq -e '.contents.value | contains("enum Color")' > /dev/null
+check "hover on a type" '.contents.value | contains("enum Color")' hover "$macro_sample" 4 6
 
 # 5. Test hover documentation lookup (property name declaration at line 9, col 20)
-hover_prop=$(python3 "$tool" --dir "$macro_dir" hover "$macro_sample" 9 20)
-echo "$hover_prop" | jq -e '.contents.value | contains("var name: String")' > /dev/null
+check "hover on a property" '.contents.value | contains("var name: String")' \
+    hover "$macro_sample" 9 20
 
 # 6. Test reference searching
-python3 "$tool" --dir "$macro_dir" references "$macro_sample" 4 6 | jq empty
+check "references" 'true' references "$macro_sample" 4 6
 
 # 7. Test macro expansion / previewing on attached macro (@Bijection at line 9, col 6)
-expand_attached=$(python3 "$tool" --dir "$macro_dir" expand "$macro_sample" 9 6)
-echo "$expand_attached" | jq -e 'any(.[]; (.expansion // "") | contains("init?(_ $value: borrowing String)"))' > /dev/null
+check "attached macro expansion" \
+    'any(.[]; (.expansion // "") | contains("init?(_ $value: borrowing String)"))' \
+    expand "$macro_sample" 9 6
 
 # 8. Test macro expansion / previewing on freestanding macro (#assert at line 18, col 1)
-expand_free=$(python3 "$tool" --dir "$macro_dir" expand "$macro_sample" 18 1)
-echo "$expand_free" | jq -e 'any(.[]; (.expansion // "") | contains("fatalError"))' > /dev/null
+check "freestanding macro expansion" 'any(.[]; (.expansion // "") | contains("fatalError"))' \
+    expand "$macro_sample" 18 1
 
 echo "agent tooling tests passed with real tokens!"
